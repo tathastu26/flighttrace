@@ -1,4 +1,6 @@
 import { NextResponse } from 'next/server'
+import { scrapeFlightDelay } from '@/lib/scrapeFlightStats'
+import { calculateDelay, weatherDelay } from '@/lib/getDelay'
 
 const AIRLABS_BASE = 'https://airlabs.co/api/v9'
 const OPEN_WEATHER_BASE = 'https://api.openweathermap.org/data/2.5/weather'
@@ -48,6 +50,14 @@ const fetchJson = async (url: string) => {
   }
 }
 
+const fetchAirlabsFlight = async (params: { flight_iata?: string; flight_icao?: string }, apiKey: string) => {
+  const url = new URL(`${AIRLABS_BASE}/flight`)
+  if (params.flight_iata) url.searchParams.set('flight_iata', params.flight_iata)
+  if (params.flight_icao) url.searchParams.set('flight_icao', params.flight_icao)
+  url.searchParams.set('api_key', apiKey)
+  return await fetchJson(url.toString())
+}
+
 const pickAirlabsFlight = (payload: any) => {
   if (!payload) return null
   const response = payload.response
@@ -75,6 +85,14 @@ const toTimestamp = (value: unknown) => {
     return null
   }
   if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (/^\d+$/.test(trimmed)) {
+      const numeric = Number(trimmed)
+      if (Number.isFinite(numeric)) {
+        if (numeric > 10_000_000_000) return numeric
+        if (numeric > 1_000_000_000) return numeric * 1000
+      }
+    }
     const parsed = Date.parse(value)
     return Number.isNaN(parsed) ? null : parsed
   }
@@ -88,6 +106,15 @@ const pickTimestamp = (values: unknown[]) => {
   }
   return null
 }
+
+const pickRawValue = (values: unknown[]) => {
+  for (const value of values) {
+    if (value != null && value !== '') return value
+  }
+  return null
+}
+
+const toIsoString = (value: number | null) => (value == null ? null : new Date(value).toISOString())
 
 const weatherImpactScore = (weather: Record<string, unknown> | null) => {
   if (!weather) return { score: null, label: 'Unknown' }
@@ -244,15 +271,29 @@ export async function GET(req: Request) {
         : null
 
     const airlabsKey = process.env.AIRLABS_API_KEY
-    const airlabsFlightUrl = airlabsKey
-      ? `${AIRLABS_BASE}/flight?flight_iata=${flight.trim().toUpperCase()}&api_key=${airlabsKey}`
-      : null
+    const flightCode = flight.trim().toUpperCase()
+    const looksIcao = /^[A-Z]{3}\d+/.test(flightCode)
+    const iataGuess = looksIcao ? `${flightCode.slice(0, 2)}${flightCode.slice(3)}` : null
 
-    console.log('weatherUrl, airlabsFlightUrl', { weatherUrl, airlabsFlightUrl: Boolean(airlabsFlightUrl) })
-    const [weatherResponse, airlabsFlight] = await Promise.all([
-      weatherUrl ? fetchJson(weatherUrl) : Promise.resolve(null),
-      airlabsFlightUrl ? fetchJson(airlabsFlightUrl) : Promise.resolve(null),
-    ])
+    console.log('weatherUrl, airlabsKey', { weatherUrl, airlabsKey: Boolean(airlabsKey) })
+    const weatherPromise = weatherUrl ? fetchJson(weatherUrl) : Promise.resolve(null)
+    let airlabsFlight: any = null
+
+    if (airlabsKey) {
+      airlabsFlight = await fetchAirlabsFlight({ flight_iata: flightCode }, airlabsKey)
+      const primaryData = pickAirlabsFlight(airlabsFlight)
+
+      if (!primaryData && looksIcao) {
+        airlabsFlight = await fetchAirlabsFlight({ flight_icao: flightCode }, airlabsKey)
+      }
+
+      const secondaryData = pickAirlabsFlight(airlabsFlight)
+      if (!secondaryData && iataGuess) {
+        airlabsFlight = await fetchAirlabsFlight({ flight_iata: iataGuess }, airlabsKey)
+      }
+    }
+
+    const weatherResponse = await weatherPromise
     console.log('fetched weather and airlabs', { weather: Boolean(weatherResponse), airlabs: Boolean(airlabsFlight) })
 
     const weather = weatherResponse
@@ -260,7 +301,7 @@ export async function GET(req: Request) {
     const weatherImpact = weatherImpactScore(
       weather?.main ? { ...weather.main, visibility: weather.visibility, cloud_cover: weather.clouds?.all, precipitation: weather.rain?.['1h'] } : null
     )
-    const weatherDelay = weatherDelayMinutes(weatherMain)
+    const weatherDelayMins = weatherDelayMinutes(weatherMain)
 
     const airlabsData = pickAirlabsFlight(airlabsFlight)
     const apiDelayMinutes =
@@ -271,7 +312,7 @@ export async function GET(req: Request) {
       normalizeDelayMinutes(airlabsData?.delayed) ??
       null
 
-    const scheduledArrival = pickTimestamp([
+    const scheduledArrivalInputs = [
       airlabsData?.arr_time_utc,
       airlabsData?.arr_time,
       airlabsData?.arr_time_ts,
@@ -279,15 +320,82 @@ export async function GET(req: Request) {
       airlabsData?.arr_scheduled_utc,
       airlabsData?.arr_scheduled_ts,
       airlabsData?.arrival_scheduled,
-    ])
+    ]
+    const scheduledArrival = pickTimestamp(scheduledArrivalInputs)
+    const scheduledArrivalRaw = pickRawValue(scheduledArrivalInputs)
 
-    const estimatedArrival = pickTimestamp([
+    const estimatedArrivalInputs = [
       airlabsData?.arr_estimated,
       airlabsData?.arr_estimated_utc,
       airlabsData?.arr_estimated_ts,
       airlabsData?.arrival_estimated,
       airlabsData?.arr_time_estimated,
-    ])
+      airlabsData?.arr_actual,
+      airlabsData?.arr_actual_utc,
+      airlabsData?.arr_actual_ts,
+      airlabsData?.arrival_actual,
+    ]
+    const estimatedArrival = pickTimestamp(estimatedArrivalInputs)
+    const estimatedArrivalRaw = pickRawValue(estimatedArrivalInputs)
+
+    const scheduledDepartureInputs = [
+      airlabsData?.dep_time_utc,
+      airlabsData?.dep_time,
+      airlabsData?.dep_time_ts,
+      airlabsData?.dep_scheduled,
+      airlabsData?.dep_scheduled_utc,
+      airlabsData?.dep_scheduled_ts,
+      airlabsData?.departure_scheduled,
+    ]
+    const scheduledDeparture = pickTimestamp(scheduledDepartureInputs)
+    const scheduledDepartureRaw = pickRawValue(scheduledDepartureInputs)
+
+    const estimatedDepartureInputs = [
+      airlabsData?.dep_estimated,
+      airlabsData?.dep_estimated_utc,
+      airlabsData?.dep_estimated_ts,
+      airlabsData?.departure_estimated,
+      airlabsData?.dep_time_estimated,
+      airlabsData?.dep_actual,
+      airlabsData?.dep_actual_utc,
+      airlabsData?.dep_actual_ts,
+      airlabsData?.departure_actual,
+    ]
+    const estimatedDeparture = pickTimestamp(estimatedDepartureInputs)
+    const estimatedDepartureRaw = pickRawValue(estimatedDepartureInputs)
+
+    let totalDelay = 0
+    let delaySource: 'none' | 'flightstats' | 'airlabs' | 'calculated' | 'weather' = 'none'
+
+    const scrapedDelay = await scrapeFlightDelay(flight)
+    if (scrapedDelay !== null && !Number.isNaN(scrapedDelay)) {
+      totalDelay = scrapedDelay
+      delaySource = 'flightstats'
+    }
+
+    if (delaySource === 'none') {
+      const airlabsDelay = normalizeDelayMinutes(airlabsData?.delayed)
+      if (airlabsDelay != null) {
+        totalDelay = airlabsDelay
+        delaySource = 'airlabs'
+      }
+    }
+
+    if (delaySource === 'none') {
+      const calculated = calculateDelay(scheduledArrival, estimatedArrival)
+      if (calculated !== null) {
+        totalDelay = calculated
+        delaySource = 'calculated'
+      }
+    }
+
+    if (delaySource === 'none' && weather) {
+      const weatherFallback = weatherDelay(weather)
+      if (weatherFallback > 0) {
+        totalDelay = weatherFallback
+        delaySource = 'weather'
+      }
+    }
 
     const baseDelay =
       scheduledArrival != null && estimatedArrival != null
@@ -353,24 +461,23 @@ export async function GET(req: Request) {
             destinationLat: arrivalAirport.lat,
             destinationLon: arrivalAirport.lon,
             speedKts: toNumber(aircraft?.gs),
-            weatherDelay,
+            weatherDelay: weatherDelayMins,
             congestionDelay,
           })
         : {
-            totalDelay: Math.round(baseDelay + weatherDelay + congestionDelay),
+            totalDelay: Math.round(baseDelay + weatherDelayMins + congestionDelay),
             reasons: [
               baseDelay > 0 ? `Estimated ${Math.round(baseDelay)} mins from schedule drift` : null,
-              weatherDelay > 0 ? 'Weather affecting route' : null,
+              weatherDelayMins > 0 ? 'Weather affecting route' : null,
               congestionDelay > 0 ? 'Airport congestion detected' : null,
             ].filter(Boolean) as string[],
           }
 
     const usingRealDelay = apiDelayMinutes != null
-    const totalDelay = usingRealDelay ? apiDelayMinutes : calculatedFallback.totalDelay
     const reasons = usingRealDelay
       ? [
           `AirLabs reported ${apiDelayMinutes} mins delay`,
-          weatherDelay > 0 ? 'Weather affecting route' : null,
+          weatherDelayMins > 0 ? 'Weather affecting route' : null,
           congestionDelay > 0 ? 'Airport congestion detected' : null,
         ].filter(Boolean) as string[]
       : calculatedFallback.reasons
@@ -388,7 +495,7 @@ export async function GET(req: Request) {
     return NextResponse.json({
       ...(adsbData || {}),
       weatherImpact,
-      delaySource: usingRealDelay ? 'airlabs' : 'calculated-fallback',
+      delaySource,
       delayStatus: totalDelay > 15 ? 'Delayed' : 'Likely On Time',
       delayReasons: reasons,
       congestion: {
@@ -397,11 +504,19 @@ export async function GET(req: Request) {
       },
       delayBreakdown: {
         baseMinutes: usingRealDelay ? 0 : Math.round(baseDelay),
-        weatherMinutes: weatherDelay,
+        weatherMinutes: weatherDelayMins,
         congestionMinutes: congestionDelay,
         totalMinutes: totalDelay,
       },
       delayMinutes: totalDelay,
+      scheduledDepartureUtc: toIsoString(scheduledDeparture),
+      estimatedDepartureUtc: toIsoString(estimatedDeparture),
+      scheduledArrivalUtc: toIsoString(scheduledArrival),
+      estimatedArrivalUtc: toIsoString(estimatedArrival),
+      scheduledDepartureRaw,
+      estimatedDepartureRaw,
+      scheduledArrivalRaw,
+      estimatedArrivalRaw,
     })
   } catch (error) {
     console.error(error)

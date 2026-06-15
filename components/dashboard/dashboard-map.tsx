@@ -26,6 +26,17 @@ type Congestion = {
   level: string
 }
 
+type DelayTiming = {
+  scheduledDepartureUtc: string | null
+  estimatedDepartureUtc: string | null
+  scheduledArrivalUtc: string | null
+  estimatedArrivalUtc: string | null
+  scheduledDepartureRaw?: unknown
+  estimatedDepartureRaw?: unknown
+  scheduledArrivalRaw?: unknown
+  estimatedArrivalRaw?: unknown
+}
+
 type AirportMeta = {
   name: string
   city: string
@@ -153,6 +164,8 @@ export function DashboardMap() {
   const [liveWeatherImpact, setLiveWeatherImpact] = useState<WeatherImpact | null>(null)
   const [liveCongestion, setLiveCongestion] = useState<Congestion | null>(null)
   const [liveDelayMinutes, setLiveDelayMinutes] = useState<number | null>(null)
+  const [liveDelaySource, setLiveDelaySource] = useState<string | null>(null)
+  const [liveTiming, setLiveTiming] = useState<DelayTiming | null>(null)
   const [liveLoading, setLiveLoading] = useState(false)
   const [liveError, setLiveError] = useState('')
   const [liveDelayBreakdown, setLiveDelayBreakdown] = useState<{
@@ -170,6 +183,10 @@ export function DashboardMap() {
   const [snapshot, setSnapshot] = useState<FlightTrackerSnapshot | null>(null)
   const [snapshotLoading, setSnapshotLoading] = useState(false)
   const [snapshotError, setSnapshotError] = useState('')
+  const [bookedDelayMinutes, setBookedDelayMinutes] = useState<number | null>(null)
+  const [bookedDelaySource, setBookedDelaySource] = useState<string | null>(null)
+  const [bookedTiming, setBookedTiming] = useState<DelayTiming | null>(null)
+  const [bookedDelayError, setBookedDelayError] = useState('')
   const mapRef = useRef<HTMLDivElement | null>(null)
   const mapInstance = useRef<L.Map | null>(null)
   const planeMarker = useRef<L.Marker | null>(null)
@@ -368,6 +385,8 @@ export function DashboardMap() {
         setLiveWeatherImpact(null)
         setLiveCongestion(null)
         setLiveDelayMinutes(null)
+        setLiveDelaySource(null)
+        setLiveTiming(null)
         setLiveDelayBreakdown(null)
         return
       }
@@ -377,6 +396,17 @@ export function DashboardMap() {
       setLiveCongestion(data.congestion || null)
       setLiveDelayBreakdown(data.delayBreakdown || null)
       setLiveDelayMinutes(typeof data.delayMinutes === 'number' ? data.delayMinutes : null)
+      setLiveDelaySource(typeof data.delaySource === 'string' ? data.delaySource : null)
+      setLiveTiming({
+        scheduledDepartureUtc: data.scheduledDepartureUtc ?? null,
+        estimatedDepartureUtc: data.estimatedDepartureUtc ?? null,
+        scheduledArrivalUtc: data.scheduledArrivalUtc ?? null,
+        estimatedArrivalUtc: data.estimatedArrivalUtc ?? null,
+        scheduledDepartureRaw: data.scheduledDepartureRaw ?? null,
+        estimatedDepartureRaw: data.estimatedDepartureRaw ?? null,
+        scheduledArrivalRaw: data.scheduledArrivalRaw ?? null,
+        estimatedArrivalRaw: data.estimatedArrivalRaw ?? null,
+      })
     } catch (error) {
       console.error(error)
       setLiveError('Failed to fetch flight')
@@ -384,6 +414,8 @@ export function DashboardMap() {
       setLiveCongestion(null)
       setLiveDelayBreakdown(null)
       setLiveDelayMinutes(null)
+      setLiveDelaySource(null)
+      setLiveTiming(null)
       setLiveAircraft(null)
     } finally {
       setLiveLoading(false)
@@ -449,6 +481,60 @@ export function DashboardMap() {
       window.clearInterval(interval)
     }
   }, [selectedBooking])
+
+  useEffect(() => {
+    const flightNumber = selectedFlight?.flightNumber
+    if (!flightNumber) {
+      setBookedDelayMinutes(null)
+      setBookedDelaySource(null)
+      setBookedTiming(null)
+      setBookedDelayError('')
+      return
+    }
+
+    let active = true
+    setBookedDelayError('')
+
+    const loadBookedDelay = async () => {
+      try {
+        const response = await fetch(`/api/adsb?flight=${encodeURIComponent(flightNumber)}`, {
+          cache: 'no-store',
+        })
+        const data = await response.json()
+        if (!response.ok) {
+          throw new Error(data?.error || 'Failed to load flight delay')
+        }
+        if (!active) return
+
+        setBookedDelayMinutes(typeof data.delayMinutes === 'number' ? data.delayMinutes : null)
+        setBookedDelaySource(typeof data.delaySource === 'string' ? data.delaySource : null)
+        setBookedTiming({
+          scheduledDepartureUtc: data.scheduledDepartureUtc ?? null,
+          estimatedDepartureUtc: data.estimatedDepartureUtc ?? null,
+          scheduledArrivalUtc: data.scheduledArrivalUtc ?? null,
+          estimatedArrivalUtc: data.estimatedArrivalUtc ?? null,
+          scheduledDepartureRaw: data.scheduledDepartureRaw ?? null,
+          estimatedDepartureRaw: data.estimatedDepartureRaw ?? null,
+          scheduledArrivalRaw: data.scheduledArrivalRaw ?? null,
+          estimatedArrivalRaw: data.estimatedArrivalRaw ?? null,
+        })
+      } catch (error) {
+        if (!active) return
+        setBookedDelayMinutes(null)
+        setBookedDelaySource(null)
+        setBookedTiming(null)
+        setBookedDelayError(error instanceof Error ? error.message : 'Failed to load delay')
+      }
+    }
+
+    loadBookedDelay()
+    const interval = window.setInterval(loadBookedDelay, 30000)
+
+    return () => {
+      active = false
+      window.clearInterval(interval)
+    }
+  }, [selectedFlight?.flightNumber])
 
   useEffect(() => {
     if (!mapRef.current || mapInstance.current) return
@@ -795,6 +881,14 @@ export function DashboardMap() {
                   </div>
 
                   <div>
+                    <span className="text-zinc-500">Delay:</span>
+                    <div>
+                      {liveDelayMinutes != null ? `+${liveDelayMinutes} min` : 'Unknown'}
+                      {liveDelaySource ? ` · ${liveDelaySource}` : ''}
+                    </div>
+                  </div>
+
+                  <div>
                     <span className="text-zinc-500">Latitude:</span>
                     <div>{liveAircraft.lat}</div>
                   </div>
@@ -817,6 +911,50 @@ export function DashboardMap() {
                   <div>
                     <span className="text-zinc-500">Aircraft:</span>
                     <div>{liveAircraft.t || 'Unknown'}</div>
+                  </div>
+
+                  <div>
+                    <span className="text-zinc-500">Departure (scheduled):</span>
+                    <div>
+                      {liveTiming?.scheduledDepartureUtc
+                        ? new Date(liveTiming.scheduledDepartureUtc).toLocaleString()
+                        : liveTiming?.scheduledDepartureRaw
+                          ? String(liveTiming.scheduledDepartureRaw)
+                          : 'Unknown'}
+                    </div>
+                  </div>
+
+                  <div>
+                    <span className="text-zinc-500">Departure (estimated):</span>
+                    <div>
+                      {liveTiming?.estimatedDepartureUtc
+                        ? new Date(liveTiming.estimatedDepartureUtc).toLocaleString()
+                        : liveTiming?.estimatedDepartureRaw
+                          ? String(liveTiming.estimatedDepartureRaw)
+                          : 'Unknown'}
+                    </div>
+                  </div>
+
+                  <div>
+                    <span className="text-zinc-500">Arrival (scheduled):</span>
+                    <div>
+                      {liveTiming?.scheduledArrivalUtc
+                        ? new Date(liveTiming.scheduledArrivalUtc).toLocaleString()
+                        : liveTiming?.scheduledArrivalRaw
+                          ? String(liveTiming.scheduledArrivalRaw)
+                          : 'Unknown'}
+                    </div>
+                  </div>
+
+                  <div>
+                    <span className="text-zinc-500">Arrival (estimated):</span>
+                    <div>
+                      {liveTiming?.estimatedArrivalUtc
+                        ? new Date(liveTiming.estimatedArrivalUtc).toLocaleString()
+                        : liveTiming?.estimatedArrivalRaw
+                          ? String(liveTiming.estimatedArrivalRaw)
+                          : 'Unknown'}
+                    </div>
                   </div>
 
                   <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 text-sm text-zinc-400">
@@ -846,6 +984,17 @@ export function DashboardMap() {
                   </div>
 
                   <div>
+                    <span className="text-zinc-500">Delay:</span>
+                    <div>
+                      {bookedDelayMinutes != null ? `+${bookedDelayMinutes} min` : 'Unknown'}
+                      {bookedDelaySource ? ` · ${bookedDelaySource}` : ''}
+                    </div>
+                    {bookedDelayError && (
+                      <div className="text-xs text-zinc-500">{bookedDelayError}</div>
+                    )}
+                  </div>
+
+                  <div>
                     <span className="text-zinc-500">Trip:</span>
                     <div>{selectedFlight.tripName || 'Untitled trip'}</div>
                   </div>
@@ -862,6 +1011,28 @@ export function DashboardMap() {
                     <div>
                       {selectedFlight.departureDate} {selectedFlight.departureTime} →{' '}
                       {selectedFlight.arrivalDate} {selectedFlight.arrivalTime}
+                    </div>
+                  </div>
+
+                  <div>
+                    <span className="text-zinc-500">Departure (estimated):</span>
+                    <div>
+                      {bookedTiming?.estimatedDepartureUtc
+                        ? new Date(bookedTiming.estimatedDepartureUtc).toLocaleString()
+                        : bookedTiming?.estimatedDepartureRaw
+                          ? String(bookedTiming.estimatedDepartureRaw)
+                          : 'Unknown'}
+                    </div>
+                  </div>
+
+                  <div>
+                    <span className="text-zinc-500">Arrival (estimated):</span>
+                    <div>
+                      {bookedTiming?.estimatedArrivalUtc
+                        ? new Date(bookedTiming.estimatedArrivalUtc).toLocaleString()
+                        : bookedTiming?.estimatedArrivalRaw
+                          ? String(bookedTiming.estimatedArrivalRaw)
+                          : 'Unknown'}
                     </div>
                   </div>
 
